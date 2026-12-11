@@ -208,6 +208,14 @@ impl Display for Role {
     }
 }
 
+/// Whether `name` is the name of one of the top-level roles. Delegated roles are not allowed to
+/// share a name with a top-level role.
+fn is_top_level_role_name(name: &str) -> bool {
+    [Role::Root, Role::Snapshot, Role::Targets, Role::Timestamp]
+        .iter()
+        .any(|role| role.name() == name)
+}
+
 /// Wrapper struct used for TUF metadata version numbers.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2103,7 +2111,20 @@ impl Delegations {
     // TODO check all keys are used
     // TODO check all roles have their ID in the set of keys
     /// Create a new `Delegations` wrapper from the given set of trusted keys and roles.
+    ///
+    /// Returns an error if any of the roles is named after one of the top-level roles (`root`,
+    /// `snapshot`, `targets`, or `timestamp`), or if two roles share the same name.
     pub fn new(keys: HashMap<KeyId, PublicKey>, roles: Vec<Delegation>) -> Result<Self> {
+        if let Some(role) = roles
+            .iter()
+            .find(|role| is_top_level_role_name(role.name.0.as_ref()))
+        {
+            return Err(Error::IllegalArgument(format!(
+                "Cannot delegate to the top-level role {}.",
+                role.name
+            )));
+        }
+
         if roles.len()
             != roles
                 .iter()
@@ -2216,6 +2237,10 @@ impl Delegation {
     }
 
     /// Create a new delegation.
+    ///
+    /// The name is not checked here. A delegation named after a top-level role (`root`,
+    /// `snapshot`, `targets`, or `timestamp`) is rejected by [`Delegations::new`] and by
+    /// deserialization.
     pub fn new(
         name: MetadataPath,
         terminating: bool,
@@ -2284,9 +2309,18 @@ impl Serialize for Delegation {
 impl<'de> Deserialize<'de> for Delegation {
     fn deserialize<D: Deserializer<'de>>(de: D) -> ::std::result::Result<Self, D::Error> {
         let intermediate: shims::Delegation = Deserialize::deserialize(de)?;
-        intermediate
+        let delegation: Self = intermediate
             .try_into()
-            .map_err(|e| DeserializeError::custom(format!("{:?}", e)))
+            .map_err(|e| DeserializeError::custom(format!("{:?}", e)))?;
+
+        if is_top_level_role_name(delegation.name.0.as_ref()) {
+            return Err(DeserializeError::custom(format!(
+                "Cannot delegate to the top-level role {}.",
+                delegation.name
+            )));
+        }
+
+        Ok(delegation)
     }
 }
 
@@ -3412,6 +3446,39 @@ mod test {
         assert_eq!(decoded, targets);
     }
 
+    // Refuse to deserialize targets metadata that delegates to a top-level role
+    #[test]
+    fn deserialize_json_targets_with_top_level_role_delegation() {
+        let key = Ed25519PrivateKey::from_pkcs8(ED25519_1_PK8)
+            .unwrap()
+            .public()
+            .clone();
+
+        for name in ["root", "snapshot", "targets", "timestamp"] {
+            let jsn = json!({
+                "_type": "targets",
+                "spec_version": "1.0.0",
+                "version": 1,
+                "expires": "2017-01-01T00:00:00Z",
+                "targets": {},
+                "delegations": {
+                    "keys": {},
+                    "roles": [
+                        {
+                            "name": name,
+                            "terminating": false,
+                            "threshold": 1,
+                            "keyids": [key.key_id().to_string()],
+                            "paths": ["baz/quux"],
+                        },
+                    ],
+                }
+            });
+
+            assert!(serde_json::from_value::<TargetsMetadata>(jsn).is_err());
+        }
+    }
+
     #[test]
     fn serde_signed_metadata() {
         let snapshot = SnapshotMetadataBuilder::new()
@@ -3968,6 +4035,69 @@ mod test {
             .unwrap()
             .push(dupe);
         assert!(serde_json::from_value::<Delegations>(delegations).is_err());
+    }
+
+    // Refuse to deserialize delegations that use a top-level role name
+    #[test]
+    fn deserialize_json_delegations_top_level_role_names() {
+        for name in ["root", "snapshot", "targets", "timestamp"] {
+            let mut delegations = make_delegations();
+            delegations["roles"][0]["name"] = json!(name);
+            assert!(serde_json::from_value::<Delegations>(delegations).is_err());
+        }
+    }
+
+    // Refuse to deserialize a delegation that uses a top-level role name
+    #[test]
+    fn deserialize_json_delegation_top_level_role_names() {
+        for name in ["root", "snapshot", "targets", "timestamp"] {
+            let mut delegation = make_delegation();
+            delegation["name"] = json!(name);
+            assert!(serde_json::from_value::<Delegation>(delegation).is_err());
+        }
+    }
+
+    // Refuse to construct delegations that use a top-level role name
+    #[test]
+    fn delegations_new_top_level_role_names() {
+        let key = Ed25519PrivateKey::from_pkcs8(ED25519_1_PK8)
+            .unwrap()
+            .public()
+            .clone();
+        let keys = hashmap! { key.key_id().clone() => key.clone() };
+
+        let delegation_named = |name: &str| {
+            Delegation::new(
+                MetadataPath::new(name.to_string()).unwrap(),
+                false,
+                MetadataThreshold::ONE,
+                hashset!(key.key_id().clone()),
+                hashset!(TargetPath::new("bar").unwrap()),
+            )
+            .unwrap()
+        };
+
+        for name in ["root", "snapshot", "targets", "timestamp"] {
+            let delegation = delegation_named(name);
+
+            assert_matches!(
+                Delegations::new(keys.clone(), vec![delegation.clone()]),
+                Err(Error::IllegalArgument(_))
+            );
+
+            // The builder goes through the same check.
+            let built = Delegations::builder()
+                .key(key.clone())
+                .role(delegation)
+                .build();
+            assert!(built.is_err());
+        }
+
+        // Only the exact top-level role names are reserved.
+        for name in ["roots", "Root", "root/foo", "my-targets"] {
+            let delegations = Delegations::new(keys.clone(), vec![delegation_named(name)]);
+            assert!(delegations.is_ok());
+        }
     }
 
     // Refuse to deserialize a delegation with insufficient threshold
